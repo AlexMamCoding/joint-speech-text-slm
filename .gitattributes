@@ -1,0 +1,2 @@
+pretrained_models/Fun-Audio-Chat-8B/model.safetensors filter=lfs diff=lfs merge=lfs -text
+pretrained_models/Fun-CosyVoice3-0.5B/campplus.onnx filter=lfs diff=lfs merge=lfs -text

@@ -83,3 +83,7 @@ htmlcov/
 
 # Distribution
 *.whl
+*.safetensors
+*.arrow
+*.onnx
+*.bin
