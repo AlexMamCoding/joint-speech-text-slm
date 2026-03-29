@@ -150,7 +150,7 @@ class FunAudioChatProcessor(ProcessorMixin):
                 The audio or batch of audios to be prepared. Each audio can be a NumPy array.
         """
 
-        # Handle BC when user passes deprecated keyword argument
+        # 兼容旧接口：仍允许使用 audios 传参，但提示未来版本废弃
         if audios is not None and audio is None:
             audio = audios
             warnings.warn(
@@ -159,6 +159,7 @@ class FunAudioChatProcessor(ProcessorMixin):
                 FutureWarning,
             )
 
+        # 规范 text 输入为 List[str]
         if text is None:
             raise ValueError("You need to specify `text` input to process.")
         elif isinstance(text, str):
@@ -171,74 +172,86 @@ class FunAudioChatProcessor(ProcessorMixin):
             tokenizer_init_kwargs=self.tokenizer.init_kwargs,
             **kwargs,
         )
+        # output_kwargs 统一了 text/audio 的参数配置（padding、return_tensors 等）
 
         if audio is not None:
-            # Check if audio is a list of numpy arrays (wav_list) or JSON strings
+            # 判断 audio 输入格式：wav_list（numpy 数组列表）或 JSON 字符串列表
             is_wav_list = isinstance(audio[0], np.ndarray) if isinstance(audio, list) and len(audio) > 0 else False
             
             if is_wav_list:
-                # Handle wav_list input: list of numpy arrays
+                # 处理 wav_list：直接使用波形数组
                 audio_wavs = audio
                 audio_path = []
                 if output_kwargs["audio_kwargs"].get("sampling_rate", None) is not None:
-                    # Resample audio to the specified sampling rate
+                    # 如指定了采样率，先重采样到目标采样率
                     audio_wavs = [librosa.resample(wav, orig_sr=output_kwargs["audio_kwargs"]["sampling_rate"], target_sr=getattr(self, "audio_sampling_rate", 16000)) for wav in audio_wavs]
                     output_kwargs["audio_kwargs"].pop("sampling_rate")
                 
-                # Calculate speech tokens based on 25Hz frame rate
-                # Assuming audio_sampling_rate is 16000 Hz
+                # 根据 25Hz 帧率计算 speech token 长度（假设采样率为 16k）
                 sampling_rate = getattr(self, "audio_sampling_rate", 16000)
                 frame_rate = 25  # 25 Hz
                 
                 speech = []
                 for wav in audio_wavs:
-                    # Calculate number of frames at 25Hz
+                    # 根据时长估算 25Hz 帧数
                     duration_seconds = len(wav) / sampling_rate
                     num_frames = int(duration_seconds * frame_rate)
-                    # Construct speech token with audio_pad_token
+                    # 用 audio_pad_token 填充生成 speech token 串
                     speech_token = self.audio_pad_token * num_frames
+                    print(f"speech_token: {speech_token}")
                     speech.append(speech_token)
                 
+                # 与 JSON 格式保持统一字段结构
                 parsed_audios = [{'path': '', 'token': token} for token in speech]
             else:
-                # Handle original JSON string format
+                # 处理原始 JSON 字符串格式：包含 path 与 token
                 parsed_audios = [json.loads(au) for au in audio]
                 audio_path = [audio_data['path'] for audio_data in parsed_audios if audio_data['path'] != '']
                 speech = [audio_data['token'] for audio_data in parsed_audios]
                 audio_wavs = None
 
-            # ensure we have as much audios as audio tokens
+            # 校验 text 中 <audio> 占位符数量与 audio 数量一致
             num_audio_tokens = sum(sample.count(self.audio_token) for sample in text)
+            for sample in text:
+              print(f"sample looks like this: {sample}")
+            print(f"text looks like this: {text}")
             num_audios = len(speech)
             if num_audio_tokens != num_audios:
                 raise ValueError(
                     f"Found {num_audio_tokens} {self.audio_token} token{'s' if num_audio_tokens > 1 else ''} in provided text but received {num_audios} audio{'s' if num_audios > 1 else ''}"
                 )
             
-            # Some kwargs should not be changed so we can expand text with audio tokens below
+            # speech tokenizer 的固定配置：注意 padding/返回张量等设置
             output_kwargs["audio_kwargs"]["speech_kwargs"]["return_attention_mask"] = True
             output_kwargs["audio_kwargs"]["speech_kwargs"]["return_token_type_ids"] = False
             output_kwargs["audio_kwargs"]["speech_kwargs"]["padding"] = True
             output_kwargs["audio_kwargs"]["speech_kwargs"]["pad_to_multiple_of"] = self.audio_group_size
             output_kwargs["audio_kwargs"]["speech_kwargs"]["return_tensors"] = "pt"
             audio_inputs = self.speech_tokenizer(speech, **output_kwargs["audio_kwargs"]["speech_kwargs"])
-            # rename attention_mask to prevent conflicts later on
+            
+            # 重命名 attention_mask，避免与文本侧冲突
             audio_inputs["speech_ids"] = audio_inputs.pop("input_ids")
             audio_inputs["speech_attention_mask"] = audio_inputs.pop("attention_mask")
-
+            print("speech_ids shape:", audio_inputs["speech_ids"].shape)
+            print("speech_attention_mask:", audio_inputs["speech_attention_mask"])
+            # 计算有效 speech token 数量（按 attention_mask 求和）
             speech_lengths = audio_inputs["speech_attention_mask"].sum(-1).tolist()
             expanded_text = []
             for sample in text:
                 replace_str = []
                 while self.audio_token in sample:
                     speech_length = speech_lengths.pop(0)
+                    # 将 speech token 数量映射为 audio token 组数量
                     num_audio_tokens = (speech_length + (self.audio_group_size - 1)) // self.audio_group_size
-    
+                    print(f"nun_audio_tokens:{num_audio_tokens}, speech_length: {speech_length}")
                     expanded_audio_token = self.audio_token * int(num_audio_tokens)
-
+                    print(f"expanded_audio_token: {expanded_audio_token}")
                     audio_token_start_idx = sample.find(self.audio_token)
                     audio_token_end_idx = audio_token_start_idx + len(self.audio_token)
-
+                    print(f"sample: {sample}")
+                    print(f"audio_token_start_idx: {audio_token_start_idx}, audio_token_end_idx: {audio_token_end_idx}")
+                    
+                    # 进行有无bos和eos的检测，注意：Python切片通常左闭右开
                     has_bos = (
                         sample[audio_token_start_idx - len(self.audio_bos_token) : audio_token_start_idx]
                         == self.audio_bos_token
@@ -247,50 +260,56 @@ class FunAudioChatProcessor(ProcessorMixin):
                         sample[audio_token_end_idx : audio_token_end_idx + len(self.audio_eos_token)]
                         == self.audio_eos_token
                     )
-
-                    # Check if this audio token is surrounded by bos/eos tokens
+                    print(f"expanded_audio_token before padding: {expanded_audio_token}")
+                    # 若没有包裹 bos/eos，则补齐
                     if not has_bos and not has_eos:
                         expanded_audio_token = self.audio_bos_token + expanded_audio_token + self.audio_eos_token
-
+                    print(f"expanded_audio_token after padding: {expanded_audio_token}")
+                    
                     replace_str.append(expanded_audio_token)
+                    print(f"replace_str: {replace_str}")
+                    print(f"sample before replacement: {sample}")
                     sample = sample.replace(self.audio_token, "<placeholder>", 1)
-
+                    print(f"sample after replacement: {sample}")
                 while "<placeholder>" in sample:
                     sample = sample.replace("<placeholder>", replace_str.pop(0), 1)
                 expanded_text.append(sample)
             text = expanded_text
 
-            # Process audio features
+            # 处理音频特征（wav_list 或从路径加载）
             if is_wav_list or len(audio_path) > 0:
                 if not is_wav_list:
-                    # Load audio from paths for JSON format
+                    # JSON 格式下需从路径读取音频
                     audio_wavs = self._regularize_audios(
                         audio_path,
                         sampling_rate=getattr(self, "audio_sampling_rate", 16000),
                     )["audios"]
 
-                # Some kwargs should not be changed so we can expand text with audio tokens below
+                # 特征提取固定配置，确保 attention_mask/shape 一致
                 output_kwargs["audio_kwargs"]["return_attention_mask"] = True
                 output_kwargs["audio_kwargs"]["padding"] = "max_length"
                 # output_kwargs["audio_kwargs"]["padding"] = True
                 wav_inputs = self.feature_extractor(audio_wavs, sampling_rate=getattr(self, "audio_sampling_rate", 16000), **output_kwargs["audio_kwargs"])
-
-                # rename attention_mask to prevent conflicts later on
+                # 这里的wav_inputs已经加入了feature_attention_mask，feature_exist_mask 和 input_feature
+                # 重命名 attention_mask，避免与文本侧冲突
                 wav_inputs["feature_attention_mask"] = wav_inputs.pop("attention_mask")
                 if is_wav_list:
-                    # For wav_list, all audios exist
+                    # wav_list 情况下默认全部存在
                     wav_inputs['feature_exist_mask'] = torch.ones(len(audio_wavs), dtype=torch.bool, device=wav_inputs['feature_attention_mask'].device)
                 else:
+                    # JSON 格式下按 path 是否为空判断是否存在
                     wav_inputs['feature_exist_mask'] = torch.tensor([audio_data['path'] != '' for audio_data in parsed_audios], dtype=torch.bool, device=wav_inputs['feature_attention_mask'].device)
                 audio_inputs.update(wav_inputs)
 
+        # 文本侧编码
         return_tensors = output_kwargs["text_kwargs"].pop("return_tensors", None)
         inputs = self.tokenizer(text, **output_kwargs["text_kwargs"])
         self._check_special_mm_tokens(text, inputs, modalities=["audio"])
 
+        # 合并音频侧特征到最终输入
         if audio is not None:
             inputs.update(audio_inputs)
-
+        
         return BatchFeature(data={**inputs}, tensor_type=return_tensors)
 
     def batch_decode(self, *args, **kwargs):

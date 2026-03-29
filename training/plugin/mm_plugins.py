@@ -137,7 +137,11 @@ class FunAudioChatPlugin(BasePlugin):
                     )
                 )
             mm_inputs["feature_attention_mask"] = mm_inputs.pop("attention_mask")
-            
+            #
+# {'input_features': tensor([[[-0.7665, -0.7665, -0.7665,  ..., -0.7665, -0.7665, -0.7665],
+#          [-0.7....6036,  ..., -0.6036, -0.6036, -0.6036]]]), 'attention_mask': tensor([[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+#     ... 1, 1, 1,
+#          1]], dtype=torch.int32)}
             # Fix length mismatch between input_features and feature_attention_mask
             input_features = mm_inputs["input_features"]
             feature_attention_mask = mm_inputs["feature_attention_mask"]

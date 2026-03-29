@@ -4,27 +4,26 @@
 # You may obtain a copy of the License at
 #
 #    http://www.apache.org/licenses/LICENSE-2.0
-import math
 import os
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Union
 
-import numpy as np
 import torch
 from torch import nn
 
-from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache
 from transformers.generation import GenerationMixin
 from transformers.generation.logits_process import LogitsProcessorList, NoBadWordsLogitsProcessor
-from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import BaseModelOutput, CausalLMOutput, ModelOutput
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
-from transformers.utils import auto_docstring
-from transformers.models.auto import AutoConfig, AutoModel, AutoModelForCausalLM
-from .configuration_funaudiochat import FunAudioChatAudioEncoderConfig, FunAudioChatConfig
+from transformers.modeling_outputs import ModelOutput
+from transformers.models.auto import AutoModelForCausalLM
+from .base import FunAudioChatPreTrainedModel
+from configs.funaudiochat_config import FunAudioChatConfig
 
-
+#这个模块是模型前向返回值的数据结构（容器）。
+# 作用
+# 统一封装 Fun-Audio-Chat 一次前向/生成需要返回的所有结果。
+# 同时承载文本分支和语音分支输出（text_logits + speech_logits）。
+# 兼容 HuggingFace 常见接口：outputs.logits 默认映射到 text_logits。
 @dataclass
 class FunAudioChatCausalLMOutputWithPast(ModelOutput):
     loss: Optional[torch.FloatTensor] = None
@@ -41,733 +40,22 @@ class FunAudioChatCausalLMOutputWithPast(ModelOutput):
     @property
     def logits(self) -> torch.FloatTensor:
         return self.text_logits
-
-@auto_docstring
-class FunAudioChatPreTrainedModel(PreTrainedModel):
-    config_class = FunAudioChatConfig
-    base_model_prefix = "model"
-    supports_gradient_checkpointing = True
-    _no_split_modules = ["FunAudioChatDecoderLayer",]
-    _skip_keys_device_placement = "past_key_values"
-    _supports_flash_attn_2 = True
-    _supports_sdpa = True
-    _supports_cache_class = False
-    _supports_static_cache = False
-
-    def _init_weights(self, module):
-        # important: this ported version of Fun-Audio-Chat isn't meant for training from scratch - only
-        # inference and fine-tuning - so the proper init weights code has been removed
-        std = self.config.initializer_range if hasattr(self.config, "initializer_range") else 0.02
-
-        if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv3d, nn.ConvTranspose1d)):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.bias is not None:
-                module.bias.data.zero_()
-        elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=std)
-            if module.padding_idx is not None:
-                module.weight.data[module.padding_idx].zero_()
-        elif isinstance(module, nn.LayerNorm):
-            if module.weight is not None:
-                module.weight.data.fill_(1.0)
-            if module.bias is not None:
-                module.bias.data.zero_()
-
-
-def eager_attention_forward(
-    module: nn.Module,
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: Optional[torch.Tensor],
-    scaling: float,
-    dropout: float = 0.0,
-    **kwargs,
-):
-    key_states = key.transpose(-1, -2)
-    attn_weights = torch.matmul(query, key_states) * scaling
-
-    if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask
-
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
-    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value)
-
-    return attn_output, attn_weights
-
-
-class FunAudioChatAudioAttention(nn.Module):
-    """Multi-headed attention from 'Attention Is All You Need' paper"""
-
-    def __init__(
-        self,
-        config: FunAudioChatAudioEncoderConfig,
-    ):
-        super().__init__()
-        self.embed_dim = config.d_model
-        self.num_heads = config.encoder_attention_heads
-        self.dropout = config.attention_dropout
-        self.head_dim = self.embed_dim // self.num_heads
-        self.num_key_value_groups = 1  # needed for eager attention
-        self.config = config
-
-        if (self.head_dim * self.num_heads) != self.embed_dim:
-            raise ValueError(
-                f"embed_dim must be divisible by num_heads (got `embed_dim`: {self.embed_dim}"
-                f" and `num_heads`: {self.num_heads})."
-            )
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = 0.0
-        self.is_decoder = False
-        self.is_causal = False
-
-        self.k_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.v_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=True)
-        self.q_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=True)
-        self.out_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=True)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        cu_seqlens: Optional[torch.Tensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        seq_length, _ = hidden_states.size()
-
-        query_states = self.q_proj(hidden_states).reshape(seq_length, self.num_heads, -1)
-        key_states = self.k_proj(hidden_states).reshape(seq_length, self.num_heads, -1)
-        value_states = self.v_proj(hidden_states).reshape(seq_length, self.num_heads, -1)
-
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max()
-
-        attention_interface = eager_attention_forward
-        if self.config._attn_implementation != "eager":
-            attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
-
-        attn_output, _ = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask=attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            cu_seq_lens_q=cu_seqlens,  # pass cu seq lens for FA2
-            cu_seq_lens_k=cu_seqlens,
-            max_length_q=max_seqlen,
-            max_length_k=max_seqlen,
-            is_causal=False,
-            **kwargs,
-        )
-
-        attn_output = attn_output.reshape(seq_length, -1).contiguous()
-        attn_output = self.out_proj(attn_output)
-
-        return attn_output
-
-
-class FunAudioChatAudioEncoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: FunAudioChatAudioEncoderConfig):
-        super().__init__()
-        self.embed_dim = config.d_model
-        self.self_attn = FunAudioChatAudioAttention(config)
-        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.dropout = config.dropout
-        self.activation_fn = ACT2FN[config.activation_function]
-        self.activation_dropout = config.activation_dropout
-        self.fc1 = nn.Linear(self.embed_dim, config.encoder_ffn_dim)
-        self.fc2 = nn.Linear(config.encoder_ffn_dim, self.embed_dim)
-        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """
-        Args:
-            hidden_states (`torch.FloatTensor`): input to the layer of shape `(batch, seq_len, embed_dim)`
-            attention_mask (`torch.FloatTensor`): attention mask of size
-                `(batch, 1, tgt_len, src_len)` where padding elements are indicated by very large negative values.
-            output_attentions (`bool`, *optional*):
-                Whether or not to return the attentions tensors of all attention layers. See `attentions` under
-                returned tensors for more detail.
-        """
-        residual = hidden_states
-        hidden_states = self.self_attn_layer_norm(hidden_states)
-        hidden_states = self.self_attn(
-            hidden_states=hidden_states,
-            cu_seqlens=cu_seqlens,
-            attention_mask=attention_mask,
-            **kwargs,
-        )
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.final_layer_norm(hidden_states)
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        hidden_states = residual + hidden_states
-
-        if hidden_states.dtype == torch.float16:
-            clamp_value = torch.finfo(hidden_states.dtype).max - 1000
-            hidden_states = torch.clamp(hidden_states, min=-clamp_value, max=clamp_value)
-
-        outputs = (hidden_states,)
-
-        return outputs
-
-
-class SinusoidsPositionEmbedding(nn.Module):
-    def __init__(self, length, channels, max_timescale=10000):
-        super().__init__()
-        if channels % 2 != 0:
-            raise ValueError("SinusoidsPositionEmbedding needs even channels input")
-        log_timescale_increment = np.log(max_timescale) / (channels // 2 - 1)
-        inv_timescales = torch.exp(-log_timescale_increment * torch.arange(channels // 2).float())
-        scaled_time = torch.arange(length)[:, np.newaxis] * inv_timescales[np.newaxis, :]
-        self.register_buffer(
-            "positional_embedding",
-            torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=1),
-            persistent=False,
-        )
-
-    def forward(self, seqlen: int):
-        return self.positional_embedding[:seqlen, :]
-
-
-@auto_docstring(
-    custom_intro="""
-    Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
-    [`FunAudioChatAudioEncoderLayer`].
-    """
+from modules.continuous_audio_encoder import (
+    FunAudioChatAudioAttention,
+    FunAudioChatAudioEncoder,
+    FunAudioChatAudioEncoderLayer,
+    SinusoidsPositionEmbedding,
 )
-class FunAudioChatAudioEncoder(FunAudioChatPreTrainedModel):
-    config_class = FunAudioChatAudioEncoderConfig
-    main_input_name = "input_features"
-    _no_split_modules = ["FunAudioChatAudioEncoderLayer"]
-    _supports_sdpa = True
-
-    def __init__(self, config: FunAudioChatAudioEncoderConfig):
-        super().__init__(config)
-        self.dropout = config.dropout
-
-        embed_dim = config.d_model
-        self.num_mel_bins = config.num_mel_bins
-        self.max_source_positions = config.max_source_positions
-        self.embed_scale = math.sqrt(embed_dim) if config.scale_embedding else 1.0
-        self.n_window = config.n_window
-        self.conv1 = nn.Conv1d(self.num_mel_bins, embed_dim, kernel_size=3, padding=1)
-        self.conv2 = nn.Conv1d(embed_dim, embed_dim, kernel_size=3, stride=2, padding=1)
-        self.layers = nn.ModuleList([FunAudioChatAudioEncoderLayer(config) for _ in range(config.encoder_layers)])
-        self.ln_post = nn.LayerNorm(config.d_model)
-        self.avg_pooler = nn.AvgPool1d(2, stride=2)
-        self.proj = nn.Linear(config.d_model, config.output_dim)
-        self.gradient_checkpointing = False
-        self.positional_embedding = SinusoidsPositionEmbedding(self.max_source_positions, embed_dim)
-        self.audio_bos_eos_token = nn.Embedding(2, config.output_dim)
-        # Initialize weights and apply final processing
-        self.post_init()
-
-    def _freeze_parameters(self):
-        for param in self.parameters():
-            param.requires_grad = False
-        self._requires_grad = False
-
-    def get_input_embeddings(self) -> nn.Module:
-        return self.conv1
-
-    def set_input_embeddings(self, value: nn.Module):
-        self.conv1 = value
-
-    def _prepare_attention_mask(self, inputs_tensor: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
-        # Flash Attention 2 doesn't need a 4D mask and relies on `cu_seqlens/max_seqlen`
-        if self.config._attn_implementation == "flash_attention_2":
-            return None
-
-        seq_length = inputs_tensor.shape[0]
-        attention_mask = torch.full(
-            [1, 1, seq_length, seq_length],
-            torch.finfo(inputs_tensor.dtype).min,
-            device=inputs_tensor.device,
-            dtype=inputs_tensor.dtype,
-        )
-        for i in range(1, len(cu_seqlens)):
-            attention_mask[..., cu_seqlens[i - 1] : cu_seqlens[i], cu_seqlens[i - 1] : cu_seqlens[i]] = 0
-        return attention_mask
-
-    @auto_docstring
-    def forward(
-            self,
-            input_features,
-            feature_lens=None,
-            aftercnn_lens=None,
-            speech_maxlen=None,
-            **kwargs,
-    ):
-        r"""
-        input_features (`torch.float` of shape `(features_dim, N)`): N = sum(feature_lens)
-            Float values of mel features extracted from the raw speech waveform. Raw speech waveform can be
-            obtained by loading a `.flac` or `.wav` audio file into an array of type `List[float]` or a
-            `numpy.ndarray`, *e.g.* via the soundfile library (`pip install soundfile`). To prepare the array into
-            `input_features`, the [`AutoFeatureExtractor`] should be used for extracting the mel features, padding
-            and conversion into a tensor of type `torch.FloatTensor`. See [`~WhisperFeatureExtractor.__call__`]
-        feature_lens (`torch.LongTensor` of shape `(batch_size,)`):
-            mel length
-        aftercnn_lens (`torch.LongTensor` of shape `(batch_size,)`):
-            mel length after cnn
-        speech_maxlen (`int`, *optional*):
-            Maximum length for the output speech embeddings. Used to pad or truncate the output to a fixed size.
-        """
-        # 1. 识别有效和无效的样本
-        original_batch_size = feature_lens.size(0)
-        device = input_features.device
-        dtype = input_features.dtype
-
-        valid_mask = feature_lens > 0
-        valid_indices = torch.where(valid_mask)[0]
-
-        # 如果所有输入的长度都为0，直接返回一个全零的张量，保持正确的形状
-        if valid_indices.numel() == 0:
-            output_dim = self.proj.out_features
-            final_shape = (original_batch_size, speech_maxlen, output_dim)
-            return BaseModelOutput(
-                last_hidden_state=torch.zeros(final_shape, device=device, dtype=self.proj.weight.dtype)
-            )
-
-        # 2. 仅对有效样本进行数据准备
-        # 从扁平化的 input_features 中分离出有效样本的特征
-        input_features_list = input_features.split(feature_lens.tolist(), dim=1)
-        valid_input_features_list = [input_features_list[i] for i in valid_indices]
-        valid_input_features = torch.cat(valid_input_features_list, dim=1)
-
-        # 筛选出有效样本的长度
-        valid_feature_lens = feature_lens[valid_mask]
-        valid_aftercnn_lens = aftercnn_lens[valid_mask]
-
-        # 3. 对有效样本执行原有的处理逻辑
-        # --- START: Processing logic for valid samples only ---
-        chunk_num = torch.ceil(valid_feature_lens / (self.n_window * 2)).long()
-
-        # 使用更鲁棒的方式计算 chunk_lengths
-        chunk_lengths_list = []
-        full_chunk_len = self.n_window * 2
-        for i, length in enumerate(valid_feature_lens):
-            num_chunks_for_sample = chunk_num[i].item()
-            if num_chunks_for_sample == 0:
-                continue
-            chunk_lengths_list.extend([full_chunk_len] * (num_chunks_for_sample - 1))
-            last_chunk_len = length % full_chunk_len
-            if last_chunk_len == 0:
-                last_chunk_len = full_chunk_len
-            chunk_lengths_list.append(last_chunk_len)
-
-        chunk_lengths = torch.tensor(chunk_lengths_list, dtype=torch.long, device=device)
-
-        chunk_list = valid_input_features.split(chunk_lengths.tolist(), dim=1)
-        padded_feature, padded_mask, padded_mask_after_cnn = self.padded_and_mask_function(
-            chunk_list, chunk_lengths, padding_value=0, padding_side="right"
-        )
-        padded_embed = nn.functional.gelu(self.conv1(padded_feature)) * padded_mask
-        padded_embed = nn.functional.gelu(self.conv2(padded_embed)).transpose(1, 2)
-
-        padded_embed = padded_embed + self.positional_embedding.positional_embedding[
-                                          : padded_embed.shape[1], :
-                                          ].unsqueeze(0).to(padded_embed.dtype)
-
-        hidden_states = padded_embed[padded_mask_after_cnn]
-        cu_seqlens = torch.cat(
-            (
-                torch.zeros(1, device=padded_mask_after_cnn.device, dtype=torch.int32),
-                padded_mask_after_cnn.sum(1).cumsum(0),
-            )
-        ).to(torch.int32)
-        attention_mask = self._prepare_attention_mask(hidden_states, cu_seqlens)
-
-        for encoder_layer in self.layers:
-            layer_outputs = encoder_layer(
-                hidden_states,
-                cu_seqlens=cu_seqlens,
-                attention_mask=attention_mask,
-                **kwargs,
-            )
-            hidden_states = layer_outputs[0]
-
-        hidden_states_list = hidden_states.split(valid_aftercnn_lens.tolist(), dim=0)
-
-        # Process each audio separately to avoid memory explosion from padding
-        # (e.g., 238 samples padded to 15000 length = 4.5B elements > int32 max)
-        # Step 1: Apply pooling in loop using F.avg_pool1d (pure function, ZeRO-3 safe)
-        pooled_list = []
-        pooled_lengths = []
-        for each_audio_states in hidden_states_list:
-            # Apply avg pooling: (seq_len, hidden_dim) -> (hidden_dim, seq_len) -> pool -> (seq_len//2, hidden_dim)
-            # Use F.avg_pool1d instead of self.avg_pooler to avoid ZeRO-3 module tracking
-            # Handle very short sequences (seq_len < kernel_size) to avoid output size 0
-            seq_len = each_audio_states.shape[0]
-            if seq_len >= 2:
-                pooled = torch.nn.functional.avg_pool1d(
-                    each_audio_states.transpose(0, 1), 
-                    kernel_size=2, 
-                    stride=2
-                ).transpose(0, 1)
-            else:
-                # For sequences shorter than kernel_size, skip pooling
-                pooled = each_audio_states
-            pooled_list.append(pooled)
-            pooled_lengths.append(pooled.shape[0])
-
-        # Step 2: Concatenate all pooled results
-        pooled_concat = torch.cat(pooled_list, dim=0)  # (total_seq_len, hidden_dim)
-
-        # Step 3: Apply ln_post and proj ONCE to avoid ZeRO-3 hang from repeated module calls
-        processed_concat = self.proj(self.ln_post(pooled_concat))  # (total_seq_len, output_dim)
-
-        # Step 4: Split back to individual audios
-        processed_audio_list = list(processed_concat.split(pooled_lengths, dim=0))
-
-        # --- END: Processing logic for valid samples only ---
-
-        # 4. 重建完整的批次输出
-        # 创建一个全零的输出张量，其 batch_size 是原始的 batch_size
-        output_dim = processed_audio_list[0].shape[-1] if processed_audio_list else self.proj.out_features
-        output_hidden_states = torch.zeros(
-            (original_batch_size, speech_maxlen, output_dim),
-            dtype=processed_audio_list[0].dtype if processed_audio_list else self.proj.weight.dtype,
-            device=device,
-        )
-
-        # 将有效样本的处理结果填充到输出张量的相应位置
-        for i, (valid_idx, processed) in enumerate(zip(valid_indices, processed_audio_list)):
-            seq_len = min(processed.shape[0], speech_maxlen)
-            output_hidden_states[valid_idx, :seq_len] = processed[:seq_len]
-
-        return BaseModelOutput(last_hidden_state=output_hidden_states)
-
-    def padded_and_mask_function(self, tensor_list, tensor_len, padding_value=0, padding_side="right"):
-        """
-        Pads a sequence of tensors to their maximum length on indicated `padding_side`.
-        Then prepares a mask so that pad tokens are not attended to.
-        """
-        max_len = tensor_len.max()
-        dim = tensor_list[0].shape[0]
-        padded_tensor = torch.full(
-            size=(len(tensor_list), dim, max_len),
-            fill_value=padding_value,
-            dtype=self.dtype,
-            device=tensor_list[0].device,
-        )
-
-        batch_mask = torch.zeros(
-            (len(tensor_len), max_len),
-            dtype=torch.long,
-            device=padded_tensor.device,
-        )
-        for i, length in enumerate(tensor_len):
-            batch_mask[i, :length] = 1
-            padded_tensor[i, :, :length] = tensor_list[i]
-
-        feature_lens_after_cnn = (tensor_len - 1) // 2 + 1
-        max_len_after_cnn = feature_lens_after_cnn.max()
-        batch_mask_after_cnn = torch.zeros(
-            (len(tensor_len), max_len_after_cnn),
-            dtype=torch.long,
-            device=padded_tensor.device,
-        )
-        for i, length in enumerate(feature_lens_after_cnn):
-            batch_mask_after_cnn[i, :length] = 1
-        return (
-            padded_tensor,
-            batch_mask.unsqueeze(1),
-            batch_mask_after_cnn.bool(),
-        )
-
-    # Ignore copy
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
-        """
-        Computes the output length of the convolutional layers and the output length of the audio encoder
-        """
-        input_lengths = (input_lengths - 1) // 2 + 1
-        output_lengths = (input_lengths - 2) // 2 + 1
-        return input_lengths, output_lengths
-
-
-class FunAudioChatDiscreteEncoder(FunAudioChatPreTrainedModel):
-    config_class = FunAudioChatAudioEncoderConfig
-
-    def __init__(self, config: FunAudioChatAudioEncoderConfig):
-        super().__init__(config)
-        self.padding_idx = config.pad_token_id
-        self.group_size = config.group_size
-        self.hidden_size = config.output_dim
-        self.continuous_features_mode = getattr(config, "continuous_features_mode", "add")  # "add", "replace"
-        self.embed_tokens = nn.Embedding(config.codebook_size, self.hidden_size, self.padding_idx)
-        self.output_matching = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
-        self.continual_output_matching = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
-
-        # Initialize weights and apply final processing
-        self.post_init()
-
-    def forward(
-        self,
-        audio_ids,
-        continuous_audio_features=None,
-        continuous_audio_output_lengths=None,
-        feature_exist_mask=None,
-        return_dict=None,
-    ):
-        inputs_embeds = self.embed_tokens(audio_ids)
-        continuous_audio_hidden_states = None
-
-        inputs_embeds = inputs_embeds.reshape(inputs_embeds.shape[0], -1, self.group_size * self.hidden_size)
-        inputs_embeds_mean_value = inputs_embeds.reshape(
-            inputs_embeds.shape[0], -1, self.group_size, self.hidden_size
-        ).mean(dim=2)
-        hidden_states = self.output_matching(inputs_embeds_mean_value)
-
-        if continuous_audio_features is not None:
-            continuous_audio_features = continuous_audio_features.reshape(
-                continuous_audio_features.shape[0], -1, self.group_size, self.hidden_size
-            )
-            continuous_audio_features = continuous_audio_features.mean(dim=2)
-            continuous_audio_hidden_states = self.continual_output_matching(continuous_audio_features)
-            if self.continuous_features_mode == "add":
-                hidden_states[feature_exist_mask] += continuous_audio_hidden_states
-            else:
-                hidden_states[feature_exist_mask] = continuous_audio_hidden_states
-
-        encoder_states = (inputs_embeds, hidden_states, continuous_audio_hidden_states)
-        all_attentions = None
-        if not return_dict:
-            return tuple(v for v in [hidden_states, encoder_states, all_attentions] if v is not None)
-        return BaseModelOutput(
-            last_hidden_state=hidden_states, hidden_states=encoder_states, attentions=all_attentions
-        )
-
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
-        """
-        Computes the output length of the convolutional layers and the output length of the audio encoder
-        """
-        input_lengths = input_lengths
-        output_lengths = (input_lengths + self.group_size - 1) // self.group_size
-        return input_lengths, output_lengths
-
-
-class FunAudioChatDecoder(FunAudioChatPreTrainedModel):
-    """
-    Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
-    [`FunAudioChatDecoderLayer`].
-
-    Args:
-        config: FunAudioChatAudioEncoderConfig
-    """
-
-    config_class = FunAudioChatAudioEncoderConfig
-    main_input_name = "audio_ids"
-    _tied_weights_keys = ["lm_head.weight"]
-
-    def __init__(self, config: FunAudioChatAudioEncoderConfig):
-        super().__init__(config)
-        self.group_size = config.group_size
-        self.hidden_size = config.output_dim
-        self.pre_matching = nn.Linear(self.hidden_size, self.hidden_size * self.group_size, bias=True)
-
-        crq_transformer_config = AutoConfig.for_model(**config.crq_transformer_config)
-        self.crq_transformer = AutoModel.from_config(crq_transformer_config)
-        del self.crq_transformer.embed_tokens
-        self.input_matching = nn.Linear(self.hidden_size, crq_transformer_config.hidden_size, bias=False)
-        self.output_matching = nn.Linear(crq_transformer_config.hidden_size, self.hidden_size, bias=False)
-
-        self.lm_head = nn.Linear(config.output_dim, config.codebook_size, bias=False)
-        self.config = config
-
-        # Initialize weights and apply final processing
-        self.post_init()
-
-    def get_embeddings(self, audio_tokens):
-        return self.lm_head.weight.data[audio_tokens]
-
-    def sampling_step(self, logits):
-        # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
-        # (the clone itself is always small)
-        next_token_logits = logits[:, -1, :].to(copy=True, dtype=torch.float32, device=logits.device)
-
-        # pre-process distribution
-        next_token_scores = self.crq_logits_processor(torch.cat([self.crq_speech_ids, *self.crq_generate_tokens], dim=-1), next_token_logits)
-
-        # token selection
-        if self.crq_do_sample:
-            probs = nn.functional.softmax(next_token_scores, dim=-1)
-            # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
-            next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
-        else:
-            next_tokens = torch.argmax(next_token_scores, dim=-1)
-
-        return next_tokens, logits
-
-    def crq_generate_forward(
-        self,
-        inputs_embeds=None,
-        audio_embeds=None,
-        labels=None,
-        attention_mask=None,
-        position_ids=None,
-        output_attentions=None,
-        output_hidden_states=None,
-        return_dict=None,
-    ):
-        inputs_embeds = self.pre_matching(inputs_embeds)
-        bs, slen, hs = inputs_embeds.shape
-        hidden_states = inputs_embeds.reshape(bs, slen * self.group_size, -1)
-        self.crq_audio_embeds = (
-            self.get_embeddings(self.config.bos_token_id)[None, None, :]
-            .repeat(bs, 1, 1)
-            .to(dtype=hidden_states.dtype, device=hidden_states.device)
-            if self.crq_audio_embeds is None
-            else self.crq_audio_embeds.unsqueeze(1)
-        )
-
-        # 初始化一个空列表来存储每个步骤的 logits
-        all_logits = []
-        self.crq_generate_tokens = []
-        for i in range(self.group_size):
-            if i == 0:
-                input_embeds = (
-                    hidden_states[:, : slen * self.group_size - (self.group_size - i - 1)] + self.crq_audio_embeds
-                )
-            else:
-                input_embeds = (
-                    hidden_states[:, slen * self.group_size - (self.group_size - i)] + self.crq_audio_embeds
-                ).unsqueeze(1)
-            input_embeds = self.input_matching(input_embeds)
-            outputs = self.crq_transformer(
-                inputs_embeds=input_embeds,
-                output_attentions=output_attentions,
-                output_hidden_states=output_hidden_states,
-                past_key_values=self.crq_past_key_values,
-                use_cache=True,
-                return_dict=True,
-            )
-            self.crq_past_key_values = outputs.past_key_values
-            lhidden_states = outputs.last_hidden_state
-            lhidden_states = self.output_matching(lhidden_states)
-
-            logits = self.lm_head(lhidden_states)
-            crq_audio_tokens, logits = self.sampling_step(logits)
-            self.crq_generate_tokens.append(crq_audio_tokens.unsqueeze(1))
-            if i == 0:
-                all_logits.append(logits)
-            else:
-                all_logits.append(logits[:, -1, :].unsqueeze(1))
-
-            self.crq_audio_embeds = self.get_embeddings(crq_audio_tokens)
-
-        self.crq_generate_tokens = torch.cat(self.crq_generate_tokens, dim=1)
-        logits = torch.cat(all_logits, dim=1)
-        loss = None
-
-        # self.crq_grobal_step += 1
-        all_attentions = None
-        encoder_hidden_states = None
-        if output_hidden_states:
-            encoder_hidden_states = (hidden_states,)
-        if not return_dict:
-            return tuple(v for v in [loss, logits, encoder_hidden_states, all_attentions] if v is not None)
-        return CausalLMOutput(loss=loss, logits=logits, hidden_states=encoder_hidden_states, attentions=all_attentions)
-
-    def forward(
-        self,
-        inputs_embeds=None,
-        audio_embeds=None,
-        labels=None,
-        attention_mask=None,
-        position_ids=None,
-        output_attentions=None,
-        output_hidden_states=None,
-        return_dict=None,
-    ):
-        inputs_embeds = self.pre_matching(inputs_embeds)
-        bs, slen, _ = inputs_embeds.shape
-
-        hidden_states = inputs_embeds.reshape(bs, slen * self.group_size, -1)
-
-        if audio_embeds is not None:
-            audio_embeds = audio_embeds.view(bs, slen * self.group_size, -1)
-            audio_embeds = torch.roll(audio_embeds, shifts=-(self.group_size - 1), dims=1)
-            my_inputs_embeds = hidden_states + audio_embeds
-        else:
-            my_inputs_embeds = hidden_states
-
-        my_inputs_embeds = self.input_matching(my_inputs_embeds)
-        
-        # Expand attention_mask and position_ids for upsampling (group_size expansion)
-        crq_attention_mask = None
-        crq_position_ids = None
-        if attention_mask is not None:
-            assert attention_mask.dim() == 2, "attention_mask should be 2D"
-            crq_attention_mask = attention_mask.repeat_interleave(self.group_size, dim=1)
-
-        if position_ids is not None:
-            # Expand position_ids with fine-grained offsets
-            # Each position p becomes [p*group_size, p*group_size+1, ..., p*group_size+group_size-1]
-            # Example: [0, 1, 2, 3] with group_size=4 -> [0,1,2,3, 4,5,6,7, 8,9,10,11, 12,13,14,15]
-            # [bs, slen] -> [bs, slen, group_size] -> [bs, slen * group_size]
-            base_positions = position_ids * self.group_size  # Scale by group_size
-            crq_position_ids = base_positions.unsqueeze(-1).repeat(1, 1, self.group_size)
-            # Add sub-position offsets within each group
-            offsets = torch.arange(self.group_size, device=position_ids.device, dtype=position_ids.dtype)
-            crq_position_ids = crq_position_ids + offsets.view(1, 1, -1)
-            crq_position_ids = crq_position_ids.view(bs, -1)
-            
-            # Determine padding mask from position_ids (rightmost non-zero position)
-            # instead of attention_mask (which may be all 1s in non-neat_packing mode)
-            nonzero_mask = position_ids != 0  # [bs, slen]
-            reversed_nonzero = torch.flip(nonzero_mask, dims=[-1])  # [bs, slen]
-            first_nonzero_from_end = reversed_nonzero.to(torch.long).argmax(dim=-1)  # [bs]
-            has_nonzero = nonzero_mask.any(dim=-1)  # [bs]
-            orig_slen = position_ids.shape[1]
-            ending_pos = torch.where(has_nonzero, orig_slen - first_nonzero_from_end, torch.zeros_like(first_nonzero_from_end))
-            seq_indices = torch.arange(orig_slen, device=position_ids.device).unsqueeze(0)  # [1, slen]
-            padding_mask = seq_indices >= ending_pos.unsqueeze(-1)  # [bs, slen]
-            crq_padding_mask = padding_mask.repeat_interleave(self.group_size, dim=1)  # [bs, slen * group_size]
-            crq_position_ids = crq_position_ids.masked_fill(crq_padding_mask, 0)
-        
-        outputs = self.crq_transformer(
-            inputs_embeds=my_inputs_embeds,
-            attention_mask=crq_attention_mask,
-            position_ids=crq_position_ids,
-            output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
-            use_cache=False,
-            return_dict=True,
-        )
-        hidden_states = outputs.last_hidden_state
-        hidden_states = self.output_matching(hidden_states)
-
-        logits = self.lm_head(hidden_states)
-
-        loss = None
-        if labels is not None:
-            labels = nn.functional.pad(labels, (0, self.group_size), value=-100)
-            shift_labels = labels[..., self.group_size :].contiguous()
-            loss = self.loss_function(logits, labels, vocab_size=self.config.codebook_size, shift_labels=shift_labels)
-
-        all_attentions = None
-        encoder_hidden_states = None
-        if output_hidden_states:
-            encoder_hidden_states = (hidden_states,)
-        if not return_dict:
-            return tuple(v for v in [loss, logits, encoder_hidden_states, all_attentions] if v is not None)
-        return CausalLMOutput(loss=loss, logits=logits, hidden_states=encoder_hidden_states, attentions=all_attentions)
-
-
+from modules.discrete_audio_encoder import FunAudioChatDiscreteEncoder
+from modules.speech_refined_head import FunAudioChatDecoder
+# audio_embeds：可选语音条件（teacher-forcing辅助）
+# labels：可选监督标签
+# attention_mask / position_ids：时序控制信息
+# 输出：
+
+# logits：每个语音子步对 codebook 的预测分布
+# loss：仅训练（有 labels）时存在
+# 可选 hidden states/attentions
 class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, GenerationMixin):
     def __init__(self, config: FunAudioChatConfig):
         super().__init__(config)
@@ -874,7 +162,7 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
 
         return audio_features, audio_output_lengths
 
-    
+
     def forward(
         self,
         input_ids: Optional[torch.LongTensor] = None,
@@ -955,110 +243,189 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                 - `attentions` (`Tuple[torch.FloatTensor]`, *optional*): Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length, sequence_length)`.
                 - `attention_mask` (`torch.FloatTensor`, *optional*): The attention mask used for the forward pass.
         """
+        # 读取是否返回 attention（优先使用传参，否则走 config 默认值）
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
+        #print(f"output_attentions:{output_attentions}")
+        # 读取是否返回隐藏层（优先使用传参，否则走 config 默认值）
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
+       #print(f"output_hidden_states:{output_hidden_states}")
+        # 读取是否返回 dict（优先使用传参，否则走 config 默认值）
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        #print(f"return_dict:{return_dict}")
+        # 语音监督标签（后面按需构建）
         speech_labels = None
+        
+        # 音频/文本特征与条件变量初始化
         audio_features = None
         text_features = None
         audio_embeds = None
 
+        # 空 text_ids 视为未提供
         if text_ids is not None and text_ids.numel() == 0:
             text_ids = None
 
+        # 语音塔所在设备（多卡/分片时用于对齐）
         target_device = self.audio_tower.device
-
+        # debug("input_ids", input_ids)
+        # debug("speech_ids", speech_ids)
+        # debug("input_features", input_features)
         if inputs_embeds is None:
             # 1. Extract the input embeddings
+            # 从 input_ids 得到文本 embedding
             inputs_embeds = self.get_input_embeddings()(input_ids)
-
+            # print(f"inputs_embeds:{inputs_embeds}")
+            # print(f"inputs_embeds.shape:{inputs_embeds.shape}")
             # 2. Merge text and audios
+            ##只有在有语音 token、且不是单步解码（seq_len != 1）时才走这段。
+            # input_ids.shape[1] == 1 常见于增量生成阶段，此时通常不重复做完整融合。
+            #在自回归生成（model.generate()）的循环里，prefill 之后的每一步基本都是单步解码。
+            # 第一步（prefill）：喂整段 prompt，seq_len 往往 > 1。
+            # 后续每一步：只喂“最新 1 个 token”+ past_key_values，这就是单步解码，此时常见 input_ids.shape[1] == 1。
+            # 所以你看到的判断 input_ids.shape[1] != 1，就是在跳过这些增量步，只在整段输入阶段做重处理逻辑。
             if speech_ids is not None and input_ids.shape[1] != 1:
+                #把 speech_ids 移到目标设备（GPU/CPU），并把 dtype 对齐到 input_ids.dtype。
+                # 目的是后续拼接/索引时避免 device 或 dtype 不一致报错。
                 speech_ids = speech_ids.to(device=target_device, dtype=input_ids.dtype)
+                #同样把语音 attention mask 搬到目标设备。
                 speech_attention_mask = speech_attention_mask.to(target_device)
+                #构造语音分支的训练标签：
+                # mask 为 1 的真实 token 位置保留 speech_ids；
+                # mask 为 0 的 padding 位置写成 ignore_index（loss 会忽略这些位置）。
                 mid_speech_labels = torch.where(speech_attention_mask == 1, speech_ids, self.config.ignore_index)
-                # 将长度扩展到5的倍数
+                # 计算speech token padding之后应该有多长:等于对某个数向上取group size的整，如果是151->155
                 speech_padding_target_length = (
                     (speech_ids.shape[-1] + self.audio_tower.group_size - 1) // self.audio_tower.group_size
                 ) * self.audio_tower.group_size
+                #只有当前长度不是整组时才补齐:需要padding补齐
                 if speech_padding_target_length > speech_ids.shape[-1]:
                     padding_length = speech_padding_target_length - speech_ids.shape[-1]
+                    #在最后一维右侧补 padding_length 个 audio_pad_token_id。
+                    # (0, padding_length) 表示“左边补 0，右边补 N”。
                     speech_ids = torch.nn.functional.pad(
                         speech_ids, (0, padding_length), value=self.audio_pad_token_id
                     )
+                    #对标签做同样长度补齐，但补的是 ignore_index，保证补齐位置不参与 loss。
                     mid_speech_labels = torch.nn.functional.pad(
                         mid_speech_labels, (0, padding_length), value=self.config.ignore_index
                     )
+                #先用 speech_attention_mask.sum(-1) 得到每条样本“有效语音 token 长度”（不含 padding）。
+                    # 再调用音频塔的长度映射函数，推导：
+                    # audio_feat_lengths：特征提取阶段长度；
+                    # audio_output_lengths：经过后续下采样/编码后的输出长度。
+                    # 这些长度常用于后面做 pack/unpack、对齐 hidden states、或生成对应 mask。
                 audio_feat_lengths, audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
                     speech_attention_mask.sum(-1)
                 )
+                # 输出：audio_feat_lengths:tensor([150], device='cuda:0'), audio_output_lengths:tensor([30], device='cuda:0')
 
+                #先初始化连续语音特征为 None，表示默认不使用连续音频分支。
                 continuous_audio_features = None
+                #初始化连续语音分支对应的有效长度为 None
                 continuous_audio_output_lengths = None
+                #上游确实传了 input_features（如 mel/fbank 特征）
+                # 模型里有continuous_audio_tower 模块
                 if input_features is not None and hasattr(self, "continuous_audio_tower"):
+                    #调用函数提取连续语音特征，并返回其有效输出长度。
+                    #输入参数含义：
+                    #input_features.to(target_device): 把声学特征放到目标设备
+                    # feature_attention_mask=feature_attention_mask.to(target_device): 对应的特征 mask
+                    # speech_maxlen=speech_ids.shape[-1]: 以离散语音 token 长度作为上限/对齐参考
                     continuous_audio_features, continuous_audio_output_lengths = self.get_audio_features(
                         input_features.to(target_device),
                         feature_attention_mask=feature_attention_mask.to(target_device),
                         speech_maxlen=speech_ids.shape[-1],
                     )
+                    #将连续语音特征对齐到文本 embedding 的设备和 dtype，便于后续融合计算。
                     continuous_audio_features = continuous_audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
+                #把离散语音 token speech_ids（可带连续语音条件）输入 audio_tower，得到语音特征 audio_features。
+                # 同时传入：
 
+                # continuous_audio_features
+                # continuous_audio_output_lengths
+                # feature_exist_mask（控制哪些样本有有效音频）
+                # 具体 audio_tower做了什么，todo 细化一下
                 audio_features, *_ = self.audio_tower(
                     speech_ids,
                     continuous_audio_features=continuous_audio_features,
                     continuous_audio_output_lengths=continuous_audio_output_lengths,
                     feature_exist_mask=feature_exist_mask,
                 )
-
+                #初始化“中间文本标签”为 None，只有 text_ids 存在时才会构建。
                 mid_text_labels = None
                 # Combine text of audio to audio features
                 if text_ids is not None:
-                    # 将长度与audio对齐
+                    # 将语音 token 长度（已 pad 到 group_size 倍数）换算为音频塔输出步数。
+# 例如 155          // 5 = 31。
                     max_audio_output_length = int(speech_padding_target_length // self.audio_tower.group_size)
+                    # 文本长度比音频步长长就截断。
                     if text_ids.shape[1] > max_audio_output_length:
+                        #实际截断到目标长度。
                         text_ids = text_ids[:, :max_audio_output_length]
+                    #文本比音频短则右侧 pad。
                     elif text_ids.shape[1] < max_audio_output_length:
+                        #用 pad_token_id（若不存在则 eos_token_id）补到目标长度。
                         text_ids = torch.nn.functional.pad(
                             text_ids,
                             (0, max_audio_output_length - text_ids.shape[1]),
                             value=self.config.text_config.pad_token_id or self.config.text_config.eos_token_id,
                         )
+                    #把 eos 替换成 sil_index（静音/空白类 token），避免把 EOS 当语义 token 参与该分支学习。   
                     text_ids[text_ids == self.config.text_config.eos_token_id] = self.config.text_config.sil_index
+                    #若定义了 pad token，再做一次替换。
                     if self.config.text_config.pad_token_id is not None:
+                        #把 pad 也替换为 sil_index，统一无效位语义。
                         text_ids[text_ids == self.config.text_config.pad_token_id] = self.config.text_config.sil_index
+                    #对齐设备和 dtype。
                     text_ids = text_ids.to(device=target_device, dtype=input_ids.dtype)
+                    
+
+                    #按 speech_attention_mask（并按 group_size 下采样）生成文本侧标签：
+                    # 有效语音步位置填真实 text_ids
+                    # 无效位置填 ignore_index（loss 忽略）
                     mid_text_labels = torch.where(
                         speech_attention_mask[:, :: self.config.audio_config.group_size] == 1,
                         text_ids,
                         self.config.ignore_index,
                     )
-
+                    #把文本 token 映射为 embedding。
                     text_features = self.get_input_embeddings()(text_ids)
+                    #将 text_attention_mask 为假（无效）的位清零，避免污染融合。
                     text_features = text_features.masked_fill(~text_attention_mask[:, None, None], 0.0).to(
                         dtype=text_features.dtype
                     )
+                    #文本无效位标签设为 ignore_index。
                     mid_text_labels.masked_fill_(~text_attention_mask[:, None], self.config.ignore_index)
+                    #把标签 dtype 对齐到 input_ids.dtype。
                     mid_text_labels = mid_text_labels.to(dtype=input_ids.dtype)
-
+                    #文本 embedding 和语音特征做简单平均融合，得到最终用于替换 <audio> token 的特征。
                     audio_features = (text_features + audio_features) / 2
-
+                #拆出三维：音频数、每条最大步数、embedding 维度。
                 num_audios, max_audio_tokens, embed_dim = audio_features.shape
+                #构造 [1, T] 的位置索引。
                 audio_features_mask = torch.arange(max_audio_tokens, device=audio_output_lengths.device)[None, :]
+                #与每条样本有效长度比较，得到 [B, T] 的有效位布尔 mask。
                 audio_features_mask = audio_features_mask < audio_output_lengths[:, None]
+                #把三维特征压平成仅保留有效步的二维序列 [N_valid, D]
                 audio_features = audio_features[audio_features_mask]
-
+                #统计文本序列里 <audio> 占位 token 的总数量。
                 n_audio_tokens = (input_ids == self.config.audio_token_index).sum().item()
+                #统计有效音频特征条目数。
                 n_audio_features = audio_features.shape[0]
-
+                #数量不一致则报错，防止错位替换。
                 if n_audio_tokens != n_audio_features:
                     raise ValueError(
                         f"Audio features and audio tokens do not match: tokens: {n_audio_tokens}, features {n_audio_features}"
                     )
+                #构造 <audio> 位置 mask。
                 special_audio_mask = (input_ids == self.config.audio_token_index).to(inputs_embeds.device)
+                #扩一维以匹配 embedding 形状 [B, L, 1]。
                 special_audio_mask = special_audio_mask.unsqueeze(-1)
+                #把音频特征对齐到 inputs_embeds 的设备和 dtype。
                 audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
+                #用 audio_features 逐个替换文本序列中 <audio> token 的 embedding 位点。
+                # 这一步完成“把音频信息注入 LLM 输入”。
                 inputs_embeds = inputs_embeds.masked_scatter(
                     special_audio_mask.expand_as(inputs_embeds), audio_features
                 )
@@ -1066,38 +433,49 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                 # 开始构建labels
                 if labels is not None:
                     # Speech LLM
+                    #先创建语音标签张量，形状 [B, L, group_size]，默认全忽略。
                     speech_labels = torch.full(
                         (*labels.shape, self.audio_tower.group_size),
                         self.config.ignore_index,
                         dtype=labels.dtype,
                         device=labels.device,
                     )
+                    #把之前的一维语音标签按 group 还原为 [B, T, group_size]。
                     mid_speech_labels = mid_speech_labels.view(
                         mid_speech_labels.shape[0], -1, self.audio_tower.group_size
                     )
+                    #仅提取有效音频步对应的标签，拉平成一维序列。
                     mid_speech_labels = mid_speech_labels[
                         audio_features_mask.unsqueeze(-1).expand_as(mid_speech_labels)
                     ]
+                    #把有效语音标签散射回 <audio> 对应的位置
                     speech_labels = speech_labels.masked_scatter(
                         special_audio_mask.expand_as(speech_labels), mid_speech_labels
                     )
+                    #记录原文本 labels 里本来就该忽略的位置。
                     non_labels_mask = labels == self.config.ignore_index
+                    #这些原本无监督位置在语音标签里也保持忽略。
                     speech_labels = speech_labels.masked_fill(non_labels_mask.unsqueeze(-1), self.config.ignore_index)
-
+                    #定位文本标签中的音频结束标记位置。
                     audio_eos_mask = labels == self.config.text_config.audio_eos_index
+                    #把这些位置整组语音标签设成语音 EOS token，显式教模型结束音频。
                     speech_labels = speech_labels.masked_fill(
                         audio_eos_mask.unsqueeze(-1), self.config.audio_config.eos_token_id
                     )
+                    #展平成 [B, L*group_size]，供语音逆塔/解码头使用。
                     speech_labels = speech_labels.reshape(speech_labels.shape[0], -1)
 
-                    # Text LLM
+                    # Text LLM,文本 LLM 的监督中，<audio> 占位位点不参与文本 loss。
                     labels[labels == self.config.audio_token_index] = self.config.ignore_index
+                    #如果构建了文本对齐标签，则回填到 <audio> 位置。
                     if mid_text_labels is not None:
+                        #先只保留有效音频步的文本标签。
                         mid_text_labels = mid_text_labels[audio_features_mask]
+                        #把这些标签写回文本 labels 的 <audio> 位点，实现文本分支上的对齐监督。
                         labels = labels.masked_scatter(special_audio_mask.squeeze(-1), mid_text_labels)
                         labels.masked_fill_(non_labels_mask, self.config.ignore_index)
 
-
+        #调用主语言模型前向，输入是已经注入音频后的 inputs_embeds，并输出 hidden states。
         outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -1109,27 +487,45 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
             output_hidden_states=True,
             return_dict=True,
         )
+        #某些模型有辅助损失（如 MoE），有则取出。
         aux_loss = outputs.aux_loss if hasattr(outputs, 'aux_loss') else None
         speech_loss = None
         speech_logits = None
+        #只有配置了“语音逆塔”（从隐藏态回归语音 token）才走语音生成训练分支。
         if self.audio_invert_tower is not None:
+            #取 LLM 最后一层隐藏状态。
             last_hidden_state = outputs.hidden_states[-1]
-
+            #训练时有语音标签则准备对应输入嵌入。
             if speech_labels is not None:
-                audio_embeds = self.audio_tower(
+               #将 speech_labels（忽略位替换成 pad）送进 audio_tower，取其底层 hidden 作为条件。
+              audio_embeds = self.audio_tower(
                     speech_labels.masked_fill(speech_labels == self.config.ignore_index, self.audio_pad_token_id),
                     return_dict=True,
                 ).hidden_states[0]
             else:
                 audio_embeds = None
-
+            #若未禁用语音生成，则执行语音逆向建模。
             if not self.sp_gen_kwargs['disable_speech']:
+                #先以 LLM 隐藏态为基础输入。
                 speech_inputs_embeds = last_hidden_state
                 if text_embeds is None:
+                    #由原始 input_ids 得到文本 embedding。
                     text_embeds = self.get_input_embeddings()(input_ids)
+                    #如果有融合用文本特征，则把 <audio> 位点替换成对应文本特征版本。
                     if text_features is not None:
                         text_embeds = text_embeds.masked_scatter(special_audio_mask.expand_as(text_embeds), text_features[audio_features_mask])
+                # 确保与 speech_inputs_embeds 在同一设备，避免多卡/分片下设备不一致
+                if text_embeds.device != speech_inputs_embeds.device:
+                    text_embeds = text_embeds.to(speech_inputs_embeds.device)
+                #把文本 embedding（detach，阻断梯度）加到语音输入 embedding 上，形成多源条件。
                 speech_inputs_embeds = speech_inputs_embeds + text_embeds.detach()
+                #运行语音逆塔，输入包括：
+
+                # audio_embeds 条件
+                # speech_inputs_embeds
+                # speech_labels（若训练）
+                # attention_mask, position_ids
+
                 speech_output = self.audio_invert_tower(
                     audio_embeds=audio_embeds,
                     inputs_embeds=speech_inputs_embeds,
@@ -1138,12 +534,16 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                     position_ids=position_ids,
                     return_dict=True,
                 )
+                #取语音分支损失。
                 speech_loss = speech_output.loss
+                #取语音分支 logits。
                 speech_logits = speech_output.logits
 
         loss = None
         text_loss = None
+        #训练模式下计算损失。
         if labels is not None:
+            #文本分支 loss 来自主语言模型。
             text_loss = outputs.loss
             loss = text_loss + 0.0
 
@@ -1151,9 +551,13 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                 loss += speech_loss
 
         if not return_dict:
+            #组装非字典返回值。
             output = (outputs.logits, speech_logits) + outputs[1:]
             return (loss, text_loss, speech_loss) + output if loss is not None else output
-
+        #默认返回结构化字典对象，含：
+        # loss/aux_loss/text_loss/speech_loss
+        # text_logits/speech_logits
+        # past_key_values/hidden_states/attentions/attention_mask
         return FunAudioChatCausalLMOutputWithPast(
             loss=loss,
             aux_loss=aux_loss,
@@ -1176,10 +580,14 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs,
     ):
+        # 从 kwargs 中取出语音相关输入
         speech_ids = kwargs.pop("speech_ids", None)
+        # 标记是否只走单模态（仅文本或仅语音）
         single_modal = kwargs.pop("single_modal", False)
+        # 语音 token 的 attention mask
         speech_attention_mask = kwargs.pop("speech_attention_mask", None)
 
+        # 调用父类方法准备基础输入（含 attention_mask / past_key_values 等）
         model_inputs = super().prepare_inputs_for_generation(
             input_ids,
             past_key_values=past_key_values,
@@ -1189,24 +597,34 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
             **kwargs,
         )
 
+        # 非 prefill 阶段，只取当前 step 的 token embedding 作为 text_features
         if not self.is_prefill:
             text_features = self.get_input_embeddings()(input_ids[:, -1]).unsqueeze(1)
             model_inputs.update({"text_embeds": text_features})
 
+        # 如果还没有进入语音生成状态，重置语音逆塔的步数计数
         if not any(self.generate_speech) and self.audio_invert_tower is not None:
             self.audio_invert_tower.crq_grobal_step = 0
 
         # 9. Deal with speech generation
+        # 当最后一个 token 是 audio_bos 时，开启语音生成
         self.generate_speech |= input_ids[:, -1] == self.config.text_config.audio_bos_index
+        # 已进入语音生成且已有 speech_ids，则构建音频输入 embedding
         if any(self.generate_speech) and speech_ids is not None and speech_ids.shape[-1] != 0:
+            # 取最后一组语音 token 作为语音塔输入
             audio_features = self.audio_tower(speech_ids[:, -self.config.audio_config.group_size:])[0]
+            # 同步当前文本 token embedding
             text_features = self.get_input_embeddings()(input_ids[:, -1]).unsqueeze(1)
             # XXX: double generate
+            # 若不是单模态，则把文本和语音特征做简单平均融合
             if not single_modal:
                 audio_features = (text_features + audio_features) / 2
+            # 在生成语音的样本上使用语音特征，其余样本仍用文本特征
             inputs_embeds = torch.where(self.generate_speech[:, None].unsqueeze(1), audio_features, text_features)
+            # input_ids 置空，改为直接喂 inputs_embeds
             model_inputs.update({"input_ids": None, "inputs_embeds": inputs_embeds})
 
+        # 把语音相关信息回传给后续 forward
         model_inputs.update(
             {
                 "speech_attention_mask": speech_attention_mask,
@@ -1257,81 +675,122 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
             `return_dict_in_generate=True` or a [`~generation.GenerateEncoderDecoderOutput`] if
             `model.config.is_encoder_decoder=True`.
         """
+        # sample 模块职责：
+        # 1) 负责完整“生成循环”（采样/贪心、停止条件、cache 更新、流式输出）。
+        # 2) 每一步都会调用模型 forward（或编译版 forward）拿到 logits/hidden_states。
+        # 3) 在本实现中还同时驱动语音分支的生成与自回灌。
         # init values
+        #取 padding token，用于已结束样本后续步填充。
         pad_token_id = generation_config._pad_token_tensor
+        #是否在生成时返回注意力。
         output_attentions = generation_config.output_attentions
+        #是否返回隐藏层状态。
         output_hidden_states = generation_config.output_hidden_states
+        #是否记录每一步分数。
         output_scores = generation_config.output_scores
+        #是否记录每一步原始 logits。
         output_logits = generation_config.output_logits
+        #是否记录每一步原始 logits。
         return_dict_in_generate = generation_config.return_dict_in_generate
+        #是否记录每一步原始 logits。
         has_eos_stopping_criteria = any(hasattr(criteria, "eos_token_id") for criteria in stopping_criteria)
+        #是否走采样（而不是贪心）
         do_sample = generation_config.do_sample
+        #你自定义：文本是否强制 greedy。
         text_greedy = self.sp_gen_kwargs.get('text_greedy', False)
+        #你自定义：语音是否只走 CRQ 内部采样。
         only_crq_sampling = self.sp_gen_kwargs.get('only_crq_sampling', False)
+        #你自定义：是否强制下一文本 token 为 audio_bos。
         force_text_abos = self.sp_gen_kwargs.get('force_text_abos', False)
 
         # init attention / hidden states / scores tuples
+        #按需初始化“每步分数”容器。
         scores = () if (return_dict_in_generate and output_scores) else None
+        #按需初始化“每步原始logits”容器。
         raw_logits = () if (return_dict_in_generate and output_logits) else None
+        #按需初始化注意力容器。
         decoder_attentions = () if (return_dict_in_generate and output_attentions) else None
+        #encoder-decoder 时交叉注意力容器。
         cross_attentions = () if (return_dict_in_generate and output_attentions) else None
+        #按需初始化隐藏态容器。
         decoder_hidden_states = () if (return_dict_in_generate and output_hidden_states) else None
 
         # if model is an encoder-decoder, retrieve encoder attention weights and hidden states
+        #只有 encoder-decoder 且需 dict 输出时，抓 encoder 侧结果。
         if return_dict_in_generate and self.config.is_encoder_decoder:
+            #保存 encoder attentions。
             encoder_attentions = model_kwargs["encoder_outputs"].get("attentions") if output_attentions else None
+            #保存 encoder hidden states。
             encoder_hidden_states = (
                 model_kwargs["encoder_outputs"].get("hidden_states") if output_hidden_states else None
             )
 
         # keep track of which sequences are already finished
+        #初始 batch 大小和当前序列长度。
         batch_size, cur_len = input_ids.shape[:2]
+        #多卡同步用：当前进程是否已完成。
         this_peer_finished = False
+        #当前进程是否结束
         unfinished_sequences = torch.ones(batch_size, dtype=torch.long, device=input_ids.device)
+        #初始化 cache_position 等增量解码状态
         model_kwargs = self._get_initial_cache_position(cur_len, input_ids.device, model_kwargs)
-
+        #默认 forward 调用句柄。
         model_forward = self.__call__
+        #是否满足编译执行条件。
         compile_forward = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        #满足则切换编译版 forward。
         if compile_forward:
             os.environ["TOKENIZERS_PARALLELISM"] = "0"
             model_forward = self.get_compiled_call(generation_config.compile_config)
 
         if generation_config.prefill_chunk_size is not None:
+        #对首轮长 prompt 进行分块预填充。
             model_kwargs = self._prefill_chunking(input_ids, generation_config, **model_kwargs)
             is_prefill = False
         else:
             is_prefill = True
 
         # CH: Generate speech init
+        #初始化“已生成语音 token 序列”为长度0。
         speech_ids = torch.empty(input_ids.size(0), 0, dtype=input_ids.dtype, device=input_ids.device)
+        #每个样本是否处于“正在生成语音”状态。
         self.generate_speech = torch.zeros(input_ids.size(0), dtype=torch.bool, device=input_ids.device)
-
+        #把语音逆塔切到生成专用 forward。
         self.audio_invert_tower.forward = self.audio_invert_tower.crq_generate_forward
+        #清空语音分支 KV cache。
         self.audio_invert_tower.crq_past_key_values = None
+        #清空语音分支上一步音频 embedding 状态。
         self.audio_invert_tower.crq_audio_embeds = None
+        #同步语音分支采样策略
         self.audio_invert_tower.crq_do_sample = do_sample
+        #同步当前语音 token 历史（起始为空）。
         self.audio_invert_tower.crq_speech_ids = speech_ids
         # Filter out NoBadWordsLogitsProcessor for crq (audio generation)
         crq_logits_processor = LogitsProcessorList([p for p in logits_processor if not isinstance(p, NoBadWordsLogitsProcessor)])
         self.audio_invert_tower.crq_logits_processor = crq_logits_processor
         self.audio_invert_tower.crq_grobal_step = 0
-
+        #主循环：只要还有未结束序列就继续。
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             # prepare model inputs
             self.is_prefill = is_prefill
+            #主循环：只要还有未结束序列就继续。
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
 
             # prepare variable output controls (note: some models won't accept all output controls)
+            #
             model_inputs.update({"output_attentions": output_attentions} if output_attentions else {})
             model_inputs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
-
+            #记录当前是否首轮 prefill。
             if is_prefill:
+                #首轮直接普通 forward。
                 outputs = self(**model_inputs, return_dict=True)
                 is_prefill = False
             else:
+                #之后进入增量解码（仍然是 forward，只是带 cache）。
                 outputs = model_forward(**model_inputs, return_dict=True)
 
             # synced_gpus: don't waste resources running the code we don't need; kwargs must be updated before skipping
+            #更新 cache/past_key_values 等，供下一步复用。
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,
                 model_kwargs,
@@ -1342,17 +801,21 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
 
             # Copy is needed to avoid keeping a hanging ref to outputs.logits which may be very large for first iteration
             # (the clone itself is always small)
+            #取最后时刻文本 logits，拷贝成 float32 以稳定后处理。
             next_token_logits = outputs.logits[:, -1, :].to(copy=True, dtype=torch.float32, device=input_ids.device)
 
             # pre-process distribution
             if not text_greedy:
+                # 走 logits_processor（温度、top-k/top-p、重复惩罚等）
                 next_token_scores = logits_processor(input_ids, next_token_logits)
             else:
+                # 纯 greedy 时不做采样后处理
                 next_token_scores = next_token_logits
 
             # Store scores, attentions and hidden_states when required
             if return_dict_in_generate:
                 if output_scores:
+                    #保存本步文本分数。
                     scores += (next_token_scores,)
                 if output_logits:
                     raw_logits += (next_token_logits,)
@@ -1372,10 +835,12 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
 
             # token selection
             if do_sample and not text_greedy:
+                # 按概率采样文本 token
                 probs = nn.functional.softmax(next_token_scores, dim=-1)
                 # TODO (joao): this OP throws "skipping cudagraphs due to ['incompatible ops']", find solution
                 next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
             else:
+                # 贪心选择文本 token
                 next_tokens = torch.argmax(next_token_scores, dim=-1)
 
             if force_text_abos:
@@ -1387,38 +852,55 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                 next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
 
             # update generated ids, model inputs, and length for next step
+            # 文本 token 自回灌：把本轮新生成的 token 追加回 input_ids
+            # 形状从 [B, T] 变成 [B, T+1]
             input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            # 如果开启流式输出，把本轮文本 token 推给 streamer（通常用于实时显示）
             if streamer is not None:
                 streamer.put(next_tokens.cpu())
 
             unfinished_sequences = unfinished_sequences & ~stopping_criteria(input_ids, scores)
+            # 用停止条件更新“未结束样本”掩码：
+            # stopping_criteria(...) 为 True 的样本表示应停止，取反后与当前 unfinished 做与运算
             this_peer_finished = unfinished_sequences.max() == 0
+            # 当前设备/进程是否全部样本都结束（用于多卡同步逻辑）
             cur_len += 1
-
+            # 当前生成长度 +1
             # CH: Add speech decoding
+            # 至少有一个样本处于“语音生成模式”且没有禁用语音分支，才执行语音解码
             if any(self.generate_speech) and not self.sp_gen_kwargs["disable_speech"]:
+                
                 if only_crq_sampling:
+                    # 直接复用语音逆塔内部采样结果
                     next_speech_tokens = self.audio_invert_tower.crq_generate_tokens
+                # 直接使用 audio_invert_tower 内部已经生成好的组内语音 token，形状通常 [B, G]
                 else:
+                    # 取当前步 speech_logits 的最后一个 group_size 片段
                     next_speech_token_logits = outputs.speech_logits.clone()[
                         :, -self.config.audio_config.group_size :, :
                     ].float()
                     next_speech_token_logits = next_speech_token_logits.to(input_ids.device)
-
+                     # 从 speech_logits 取最后 group_size 个时间步，作为当前轮语音token分布
+                     # 形状 [B, G, V]，V为语音词表大小
                     # pre-process distribution
                     next_speech_token_scores = logits_processor(
                         speech_ids.view(speech_ids.size(0) * self.config.audio_config.group_size, -1),
                         next_speech_token_logits.view(-1, next_speech_token_logits.size(-1)),
                     )
+                    
                     if do_sample:
+                        # 语音 token 采样
                         speech_probs = nn.functional.softmax(next_speech_token_scores, dim=-1)
                         next_speech_tokens = torch.multinomial(speech_probs, num_samples=1)
                     else:
+                        # 语音 token 贪心
                         next_speech_tokens = torch.argmax(next_speech_token_scores, dim=-1)
                     next_speech_tokens = next_speech_tokens.view(-1, self.config.audio_config.group_size)
 
+                # 判断语音是否生成到 eos（任意一个 group 内出现 eos 即认为结束）
                 finish_speech = (next_speech_tokens == self.config.audio_config.eos_token_id).any(dim=-1)
 
+                # 如果结束，用 eos 覆盖整组；否则保持原组 token
                 combined_next_speech_tokens = torch.where(
                     finish_speech[:, None], self.config.audio_config.eos_token_id, next_speech_tokens
                 )
@@ -1426,15 +908,19 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
                 if streamer is not None:
                     streamer.put(combined_next_speech_tokens.cpu())
 
+                # 语音 token 自回灌：追加到 speech_ids 并传回下一步
                 speech_ids = torch.cat([speech_ids, combined_next_speech_tokens], dim=-1)
                 self.audio_invert_tower.crq_speech_ids = speech_ids
                 model_kwargs["speech_ids"] = speech_ids
 
                 # input_ids[:, -1].masked_fill_(self.generate_speech, self.config.audio_token_index)
+                # 若语音结束，则把当前文本步的 token 改成 audio_eos，帮助文本侧同步结束
                 input_ids[:, -1].masked_fill_(finish_speech, self.config.text_config.audio_eos_index)
 
+                # 更新“仍在生成语音”的样本掩码
                 self.generate_speech = torch.logical_and(self.generate_speech, ~finish_speech)
             else:
+                # 若未生成语音，显式清空 speech_ids，避免后续 forward 误用
                 model_kwargs["speech_ids"] = None
 
             # This is needed to properly delete outputs.logits which may be very large for first iteration
@@ -1448,6 +934,7 @@ class FunAudioChatForConditionalGeneration(FunAudioChatPreTrainedModel, Generati
 
 
 __all__ = [
+    "FunAudioChatCausalLMOutputWithPast",
     "FunAudioChatForConditionalGeneration",
     "FunAudioChatPreTrainedModel",
     "FunAudioChatAudioEncoder",

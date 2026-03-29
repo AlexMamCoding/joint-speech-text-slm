@@ -13,6 +13,7 @@
 
 import sys
 import os
+from pathlib import Path
 import torchaudio
 import torch
 from loguru import logger
@@ -85,8 +86,10 @@ def token2wav(cosyvoice3_model, tokens, embedding=None, token_hop_len=25 * 30, p
 
 def get_audio_detokenizer(token_hop_len=25 * 30):
     logger.info(f"cosyvoice cuda: {torch.cuda.is_available()}")
-    cosyvoice3 = CosyVoice3('pretrained_models/Fun-CosyVoice3-0.5B-2512',
-                            load_trt=False, load_vllm=False, fp16=False)
+    repo_root = Path(__file__).resolve().parents[1]
+    default_dir = repo_root / "pretrained_models" / "Fun-CosyVoice3-0.5B-2512"
+    model_dir = os.environ.get("COSYVOICE_MODEL_DIR", str(default_dir))
+    cosyvoice3 = CosyVoice3(model_dir, load_trt=False, load_vllm=False, fp16=False)
     cosyvoice3.model.flow.decoder.estimator.static_chunk_size = 2 * token_hop_len
     logger.info(f"cosyvoice loaded")
     return cosyvoice3

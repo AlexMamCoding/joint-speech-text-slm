@@ -1,0 +1,239 @@
+{
+  "builder_name": "parquet",
+  "citation": "",
+  "config_name": "default",
+  "dataset_name": "spoken-alpaca-gpt4",
+  "dataset_size": 18404180587,
+  "description": "",
+  "download_checksums": {
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00000-of-00028-37b435f26823c63e.parquet": {
+      "num_bytes": 470674282,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00000-of-00156-553f7ade852544ca.parquet": {
+      "num_bytes": 396156678,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00001-of-00028-117f4d0f6c188a71.parquet": {
+      "num_bytes": 450907205,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00001-of-00156-028cbc9c1a4a2356.parquet": {
+      "num_bytes": 457535223,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00002-of-00028-d73ff4c40e7068b6.parquet": {
+      "num_bytes": 470306227,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00002-of-00156-d70a5fd5da8a3665.parquet": {
+      "num_bytes": 460206886,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00003-of-00028-1b25a7e0c1072a47.parquet": {
+      "num_bytes": 480561382,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00003-of-00156-24f62956a4390f0e.parquet": {
+      "num_bytes": 375928989,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00004-of-00028-569a2f57288a6bb0.parquet": {
+      "num_bytes": 477877715,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00004-of-00156-a5ca98ba955c9136.parquet": {
+      "num_bytes": 487978132,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00005-of-00028-31015f2f8d6b770c.parquet": {
+      "num_bytes": 484646377,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00005-of-00156-f94ff21c4b77284f.parquet": {
+      "num_bytes": 483398109,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00006-of-00028-35e682d007c1207b.parquet": {
+      "num_bytes": 502351563,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00006-of-00156-2207717d1386310d.parquet": {
+      "num_bytes": 383216984,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00007-of-00028-c9f11d1a14ac551c.parquet": {
+      "num_bytes": 487414037,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00007-of-00156-9aabbded16e7c5eb.parquet": {
+      "num_bytes": 416336184,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00008-of-00028-974bade21a354d4d.parquet": {
+      "num_bytes": 480754121,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00008-of-00156-07b04857f75f5972.parquet": {
+      "num_bytes": 414005033,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00009-of-00028-a3b8bd57fc8a78ef.parquet": {
+      "num_bytes": 507084778,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00010-of-00028-7df2ba6568013752.parquet": {
+      "num_bytes": 491446752,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00011-of-00028-7ebc706d68838d1e.parquet": {
+      "num_bytes": 490920148,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00012-of-00028-180250b82e4c44b1.parquet": {
+      "num_bytes": 489405512,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00013-of-00028-3ea1ec56e2076d6b.parquet": {
+      "num_bytes": 489740488,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00014-of-00028-32c6a432fcaad296.parquet": {
+      "num_bytes": 493028557,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00015-of-00028-980415fdf83ab351.parquet": {
+      "num_bytes": 514742804,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00016-of-00028-45224e4f675b8024.parquet": {
+      "num_bytes": 512497027,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00017-of-00028-f114db14c5cfa345.parquet": {
+      "num_bytes": 477575180,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00018-of-00028-07704f6ec648c7e0.parquet": {
+      "num_bytes": 491683503,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00019-of-00028-376e09c1bb2719db.parquet": {
+      "num_bytes": 498035926,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00020-of-00028-8a9e27b2d5723f7c.parquet": {
+      "num_bytes": 492625918,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00021-of-00028-84d57071ced3436c.parquet": {
+      "num_bytes": 481095430,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00022-of-00028-5861023e86c0923b.parquet": {
+      "num_bytes": 502258126,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00023-of-00028-6caf8967749efd42.parquet": {
+      "num_bytes": 508872113,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00024-of-00028-144f7a387a872311.parquet": {
+      "num_bytes": 498803888,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00025-of-00028-9391082caaf2751b.parquet": {
+      "num_bytes": 498449323,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00026-of-00028-7d1fa3d2e5183a0a.parquet": {
+      "num_bytes": 489692428,
+      "checksum": null
+    },
+    "hf://datasets/voidful/spoken-alpaca-gpt4@5d3bad259a57d569e094d5000714e307831ee9ae/data/train-00027-of-00028-72a1a1472269b736.parquet": {
+      "num_bytes": 484440019,
+      "checksum": null
+    }
+  },
+  "download_size": 17592653047,
+  "features": {
+    "instruction": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "input": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "output": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "speech_input": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "input_speaker": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "output_speaker": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "input_audio": {
+      "_type": "Audio"
+    },
+    "output_audio": {
+      "_type": "Audio"
+    }
+  },
+  "homepage": "",
+  "license": "",
+  "size_in_bytes": 35996833634,
+  "splits": {
+    "train": {
+      "name": "train",
+      "num_bytes": 18404180587,
+      "num_examples": 54319,
+      "shard_lengths": [
+        2164,
+        2164,
+        2164,
+        1834,
+        2164,
+        330,
+        1834,
+        330,
+        1834,
+        2164,
+        2164,
+        2164,
+        1834,
+        1834,
+        1834,
+        1834,
+        1834,
+        1834,
+        1834,
+        3668,
+        1834,
+        1834,
+        1834,
+        1834,
+        1834,
+        1834,
+        1833,
+        1833,
+        1833
+      ],
+      "dataset_name": "spoken-alpaca-gpt4"
+    }
+  },
+  "version": {
+    "version_str": "0.0.0",
+    "major": 0,
+    "minor": 0,
+    "patch": 0
+  }
+}

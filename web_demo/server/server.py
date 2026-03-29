@@ -46,7 +46,22 @@ from transformers import AutoConfig, AutoProcessor, AutoModelForSeq2SeqLM
 from web_demo.server.protocal import encode_handshake, decode_message
 from web_demo.server.funaudiochat_infer import FunaudioChatStreamer, remove_generate_text_special_token
 
-from utils.constant import *
+from funaudiochat.configs.infer_config import (
+    AUDIO_TEMPLATE,
+    DEFAULT_S2M_GEN_KWARGS,
+    DEFAULT_SP_GEN_KWARGS,
+    MAX_HISTORY_TURNS,
+)
+from funaudiochat.configs.model_config import (
+    AUDIO_BOS_TOKEN,
+    AUDIO_PAD_TOKEN,
+    MAX_TTS_HISTORY,
+    MAX_TTS_TOKENS,
+    PRE_LOOKAHEAD_LEN,
+    TOKEN_FPS,
+    TOKEN_HOP_LEN,
+    tts_model_config,
+)
 from utils.cosyvoice_detokenizer import get_audio_detokenizer, tts_infer_streaming
 
 

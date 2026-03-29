@@ -51,7 +51,11 @@ def add_filter_to_llamafactory():
 try:
     # Step 1: Register model, config, and processor with transformers
     logger.info("Registering FunAudioChat with transformers AutoClasses...")
-    from funaudiochat.register import register_funaudiochat
+    try:
+        # Prefer the repo root register if available
+        from register import register_funaudiochat
+    except ImportError:
+        from funaudiochat.register import register_funaudiochat
     register_funaudiochat()
     logger.info("✓ FunAudioChatProcessor registered with AutoProcessor")
     
@@ -71,4 +75,3 @@ except Exception as e:
     logger.error(f"Failed to auto-register FunAudioChat: {e}")
     import traceback
     traceback.print_exc(file=sys.stderr)
-

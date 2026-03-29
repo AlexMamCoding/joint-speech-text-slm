@@ -1,49 +1,52 @@
 ### model
-model_name_or_path: ../pretrained_models/Fun-Audio-Chat-8B
+model_name_or_path: ../pretrained_models/Fun-Audio-Chat-8B  # 模型权重/配置所在路径
 
 ### method
-stage: sft
-do_train: true
-do_eval: true
-finetuning_type: full
-flash_attn: fa2
-freeze_vision_tower: false
-freeze_multi_modal_projector: false
-deepspeed: configs/deepspeed/ds_z2_config.json
-print_param_status: true
+stage: sft  # 训练阶段：SFT（监督微调）
+do_train: true  # 是否执行训练
+do_eval: true  # 是否执行评估
+finetuning_type: lora  # 微调方式：LoRA
+lora_rank: 8
+flash_attn: fa2  # 注意力实现：FlashAttention-2
+freeze_vision_tower: false  # 是否冻结视觉塔（多模态时）
+freeze_multi_modal_projector: false  # 是否冻结多模态投影层
+#为了调试暂时注释掉deepspeed
+#deepspeed: configs/deepspeed/ds_z2_config.json  # DeepSpeed 配置（ZeRO-2）
+print_param_status: true  # 打印可训练参数状态
 
 ### dataset
-dataset: spoken-alpaca-gpt4_1k
-template: funaudiochat
-cutoff_len: 2048
-overwrite_cache: true
-preprocessing_num_workers: 32
-preprocessing_batch_size: 10000
-neat_packing: true
+dataset: spoken-alpaca-gpt4_1k  # 训练数据集名称（映射自 dataset_info.json）
+template: funaudiochat  # 数据格式模板
+cutoff_len: 1024  # 单样本最大长度（token）
+overwrite_cache: true  # 覆盖预处理缓存
+preprocessing_num_workers: 32  # 预处理并行进程数
+preprocessing_batch_size: 10000  # 预处理批大小（一次处理样本数）
+neat_packing: true  # 开启无交叉注意力的序列打包
 
 ### output
-output_dir: saves/Fun-Audio-Chat-8B/SFT25122101
-logging_steps: 10
-save_strategy: steps
-save_steps: 1000
-plot_loss: true
-overwrite_output_dir: true
+output_dir: saves/Fun-Audio-Chat-8B/SFT2603141943  # 输出目录
+logging_steps: 10  # 日志间隔（步）
+save_strategy: steps  # 保存策略：按步保存
+save_steps: 1000  # 保存间隔（步）
+plot_loss: true  # 是否生成 loss 曲线
+overwrite_output_dir: true  # 覆盖已有输出目录
 
 ### train
-per_device_train_batch_size: 6
-gradient_accumulation_steps: 1
-learning_rate: 1.0e-5
-num_train_epochs: 1.0
-lr_scheduler_type: cosine_with_min_lr
-lr_scheduler_kwargs: {min_lr_rate: 0.1}
-warmup_ratio: 0.02
-bf16: true
-report_to: none
-ddp_timeout: 180000000
-disable_gradient_checkpointing: false
+max_steps: 10
+per_device_train_batch_size: 1  # 每张卡的训练 batch size
+gradient_accumulation_steps: 2  # 梯度累积步数（等效总 batch = per_device * accum * GPU 数）
+learning_rate: 1.0e-5  # 学习率
+num_train_epochs: 1.0  # 训练轮数
+lr_scheduler_type: cosine_with_min_lr  # 学习率调度类型
+lr_scheduler_kwargs: {min_lr_rate: 0.1}  # 调度器参数
+warmup_ratio: 0.02  # 预热比例
+bf16: true  # 使用 bfloat16 训练
+report_to: none  # 关闭日志上报（如 wandb）
+ddp_timeout: 180000000  # DDP 超时时间（毫秒）
+disable_gradient_checkpointing: false  # 是否禁用梯度检查点（false=启用）
 
 ### eval
-val_size: 0.01
-per_device_eval_batch_size: 6
-eval_strategy: steps
-eval_steps: 1000
+val_size: 0.01  # 验证集比例
+per_device_eval_batch_size: 1  # 每张卡评估 batch size
+eval_strategy: steps  # 评估策略：按步评估
+eval_steps: 1000  # 评估间隔（步）

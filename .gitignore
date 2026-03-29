@@ -38,6 +38,8 @@ ENV/
 
 # Model checkpoints and outputs
 pretrained_models/
+!pretrained_models/
+!pretrained_models/resume_download.py
 checkpoints/
 output/
 outputs/
@@ -57,6 +59,19 @@ tensorboard/
 # Data
 datasets/
 
+
+#training 
+
+
+# ignore datasets
+training/data/
+training/datasets/
+
+# allow specific dataset utilities
+!training/data/
+!training/data/prepare-dataset.py
+!training/data/dataset_info.json
+
 # OS
 .DS_Store
 Thumbs.db
@@ -68,4 +83,3 @@ htmlcov/
 
 # Distribution
 *.whl
-
