@@ -1,4 +1,5 @@
-# Fun-Audio-Chat
+# Joint-Speech-Text-SLM (The structure is developped upon Fun-Audio-Chat )
+# Adjustments have been made regarding how to run the codes under this new structure (2026/04/12)
 
 <p align="right">
   <a href="README.md">English</a> | <a href="README_zh.md">中文</a>
@@ -121,8 +122,8 @@ pretrained_models/
 
 ```bash
 export PYTHONPATH=`pwd`
-python examples/infer_s2t.py
-python examples/infer_s2s.py
+python scripts/infer.py (默认执行s2s, --mode 参数有s2t和s2s，--multiturn 参数为True则为多轮对话，--function_calling 参数为True则为工具调用）
+python scripts/train.py
 ```
 
 ### Web Demo
