@@ -237,7 +237,7 @@ Download [GSQA/spoken-alpaca-gpt4](https://huggingface.co/datasets/GSQA/spoken-a
 
 **Execute format conversion:**
 ```bash
-cd ../../training
+cd training
 python process/data_process.py --debug
 ```
 
@@ -248,7 +248,7 @@ Configure your dataset in [`training/data/dataset_info.json`](training/data/data
 Edit [`training/configs/sft.yaml`](training/configs/sft.yaml):
 
 ```yaml
-model_name_or_path: ../pretrained_models/Fun-Audio-Chat-8B
+model_name_or_path: pretrained_models/Fun-Audio-Chat-8B
 dataset: your_dataset
 template: funaudiochat
 output_dir: saves/your_experiment
@@ -257,7 +257,7 @@ output_dir: saves/your_experiment
 ### 3. Start Training
 
 ```bash
-bash run_shell/run.sh
+bash training/run_shell/run.sh
 ```
 
 ### 4. Monitor Training
